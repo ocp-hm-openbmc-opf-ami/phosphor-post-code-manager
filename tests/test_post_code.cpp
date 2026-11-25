@@ -939,3 +939,389 @@ TEST_F(PostCodeFixture, SavePostCodes_ShutdownRequested_IgnoresPostCode)
     emitPostCodeSignal(makeCode(kCode00, {}));
     EXPECT_EQ(countBefore, pc->currentBootCycleCount());
 }
+
+// ===========================================================================
+// 20. Host-state transitions, corrupt files, serialize failure
+// ===========================================================================
+
+class PostCodeHostFixture : public PostCodeFixture
+{
+  protected:
+    void emitHostSignal(const std::string& state, const std::string& transition)
+    {
+        auto signal = bus.new_signal(
+            (std::string(HostStatePathPrefix) + std::to_string(node)).c_str(),
+            "org.freedesktop.DBus.Properties", "PropertiesChanged");
+        signal.append(std::string("xyz.openbmc_project.State.Host"));
+        std::map<std::string, std::variant<std::string>> changed;
+        changed["CurrentHostState"] = state;
+        changed["RequestedHostTransition"] = transition;
+        signal.append(changed);
+        signal.append(std::vector<std::string>{});
+        signal.signal_send();
+        bus.flush();
+        for (int i = 0; i < 20; ++i)
+        {
+            bus.wait(10000ULL);
+            while (bus.process_discard())
+            {}
+        }
+    }
+};
+
+static const char* const kRunning =
+    "xyz.openbmc_project.State.Host.HostState.Running";
+static const char* const kOff = "xyz.openbmc_project.State.Host.HostState.Off";
+static const char* const kTransOff =
+    "xyz.openbmc_project.State.Host.Transition.Off";
+static const char* const kTransOn =
+    "xyz.openbmc_project.State.Host.Transition.On";
+static const char* const kTransFwr =
+    "xyz.openbmc_project.State.Host.Transition.ForceWarmReboot";
+
+TEST_F(PostCodeHostFixture, OffWithoutBootInProgress_DiscardsAndRemovesFile)
+{
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    ASSERT_EQ(1u, pc->currentBootCycleCount());
+    {
+        std::ofstream f(logPath / "1");
+        f << "x";
+    }
+
+    emitHostStateSignal(kOff);
+
+    EXPECT_FALSE(fs::exists(logPath / "1"));
+    EXPECT_EQ(0u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, OffWithoutBootInProgress_NoFile_CountKept)
+{
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    ASSERT_EQ(1u, pc->currentBootCycleCount());
+
+    emitHostStateSignal(kOff);
+
+    EXPECT_EQ(1u, pc->currentBootCycleCount());
+    EXPECT_FALSE(fs::exists(logPath / "1"));
+}
+
+TEST_F(PostCodeHostFixture, RunningWithTransitionOff_IgnoresPostCodes)
+{
+    emitHostSignal(kRunning, kTransOff);
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    EXPECT_EQ(0u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, ShutdownRequested_RepeatedCodesIgnored)
+{
+    emitHostSignal(kRunning, kTransOff);
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    emitPostCodeSignal(makeCode(kCode61, {}));
+    EXPECT_EQ(0u, pc->currentBootCycleCount());
+    // Re-arm: Running with other transition clears the shutdown flag
+    emitHostSignal(kRunning, kTransOn);
+    emitPostCodeSignal(makeCode(kCode90, {}));
+    EXPECT_EQ(1u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, OffWithTransitionOn_ClearsShutdownRequested)
+{
+    emitHostSignal(kOff, kTransOn);
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    EXPECT_EQ(1u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, ForceWarmReboot_ClearsCodesAndShutdownFlag)
+{
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    ASSERT_EQ(1u, pc->currentBootCycleCount());
+
+    emitHostSignal(kRunning, kTransFwr);
+
+    // postCodes was cleared, so the next code starts a fresh boot cycle
+    emitPostCodeSignal(makeCode(kCode61, {}));
+    EXPECT_EQ(2u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, HostStateOffTwice_NoSecondEffect)
+{
+    emitHostStateSignal(kOff);
+    emitHostStateSignal(kOff);
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    EXPECT_EQ(0u, pc->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, Constructor_EmptyIndexFile_DefaultsToZero)
+{
+    pc.reset();
+    {
+        std::ofstream f(logPath / CurrentBootCycleIndexName, std::ios::binary);
+    }
+    {
+        std::ofstream f(logPath / CurrentBootCycleCountName, std::ios::binary);
+    }
+    auto pc2 = reload("/xyz/openbmc_project/State/Boot/PostCode/corrupt_idx");
+    EXPECT_EQ(0u, pc2->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, GetPostCodesWithTimeStamp_CorruptArchive_Empty)
+{
+    {
+        std::ofstream f(logPath / "0", std::ios::binary);
+    }
+    EXPECT_TRUE(pc->getPostCodesWithTimeStamp(0).empty());
+    fs::remove(logPath / "0");
+}
+
+TEST_F(PostCodeHostFixture, GetPostCodes_CorruptArchive_Empty)
+{
+    // index 1 with currentBootCycleIndex 0 maps to file <max>
+    {
+        std::ofstream f(logPath / std::to_string(pc->maxBootCycleNum()),
+                        std::ios::binary);
+    }
+    EXPECT_TRUE(pc->getPostCodes(1).empty());
+    fs::remove(logPath / std::to_string(pc->maxBootCycleNum()));
+}
+
+TEST_F(PostCodeHostFixture, Serialize_UnwritableArchive_LogsAndContinues)
+{
+    emitHostStateSignal(kRunning);
+    emitPostCodeSignal(makeCode(kCodeFF, {}));
+    ASSERT_EQ(1u, pc->currentBootCycleCount());
+    // A directory in place of the archive file makes the write fail
+    fs::create_directories(logPath / "1");
+
+    emitHostStateSignal(kOff);
+
+    EXPECT_TRUE(fs::is_directory(logPath / "1"));
+    fs::remove_all(logPath / "1");
+}
+
+TEST_F(PostCodeHostFixture, Timer_Expiry_SerializesCodesToDisk)
+{
+    emitPostCodeSignal(makeCode(kCode10, {0x01}));
+    ASSERT_EQ(1u, pc->currentBootCycleCount());
+    ASSERT_FALSE(fs::exists(logPath / "1"));
+
+    // The 1 s save timer fires from the sd_event loop
+    for (int i = 0; i < 40 && !fs::exists(logPath / "1"); ++i)
+    {
+        sd_event_run(event.get(), 100000ULL);
+    }
+
+    ASSERT_TRUE(fs::exists(logPath / "1"));
+    auto codes = pc->getPostCodesWithTimeStamp(1);
+    ASSERT_EQ(1u, codes.size());
+    EXPECT_EQ(kCode10, std::get<0>(codes.begin()->second));
+}
+
+TEST_F(PostCodeHostFixture, SavePostCodes_NonEmptyExistingFile_IncrementsCycle)
+{
+    pc.reset();
+    writeCycleIndex(2);
+    writeCycleCount(2);
+    {
+        std::ofstream f(logPath / "2", std::ios::binary);
+        f << "abc";
+    }
+    // PostCode keeps a reference to the event pointer, so it must outlive pc2
+    sd_event* ev2 = nullptr;
+    sd_event_default(&ev2);
+    EventPtr event2 = EventPtr(ev2);
+    auto pc2 = std::make_unique<PostCode>(
+        bus, "/xyz/openbmc_project/State/Boot/PostCode/nonempty", event2, node);
+    ASSERT_EQ(2u, pc2->currentBootCycleCount());
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    EXPECT_EQ(3u, pc2->currentBootCycleCount());
+}
+
+// ===========================================================================
+// 21. Startup host-state query, filesystem errors, post code overflow
+// ===========================================================================
+
+#include <systemd/sd-bus.h>
+
+#include <atomic>
+#include <thread>
+
+// Answers org.freedesktop.DBus.Properties.Get on a private connection that
+// owns xyz.openbmc_project.State.Host, so the PostCode constructor's startup
+// CurrentHostState query gets a scripted reply.
+class FakeHostStateService
+{
+  public:
+    explicit FakeHostStateService(std::string state) : state(std::move(state))
+    {
+        if (sd_bus_open(&conn) < 0)
+        {
+            conn = nullptr;
+            return;
+        }
+        if (sd_bus_request_name(conn, "xyz.openbmc_project.State.Host", 0) < 0)
+        {
+            sd_bus_flush_close_unref(conn);
+            conn = nullptr;
+            return;
+        }
+        worker = std::thread([this]() { run(); });
+    }
+
+    ~FakeHostStateService()
+    {
+        stop = true;
+        if (worker.joinable())
+        {
+            worker.join();
+        }
+        if (conn)
+        {
+            sd_bus_flush_close_unref(conn);
+        }
+    }
+
+    bool ok() const
+    {
+        return conn != nullptr;
+    }
+
+  private:
+    void run()
+    {
+        while (!stop)
+        {
+            sd_bus_message* m = nullptr;
+            int r = sd_bus_process(conn, &m);
+            if (m)
+            {
+                if (sd_bus_message_is_method_call(
+                        m, "org.freedesktop.DBus.Properties", "Get"))
+                {
+                    sd_bus_message* reply = nullptr;
+                    if (sd_bus_message_new_method_return(m, &reply) >= 0)
+                    {
+                        sd_bus_message_open_container(reply, 'v', "s");
+                        sd_bus_message_append_basic(reply, 's', state.c_str());
+                        sd_bus_message_close_container(reply);
+                        sd_bus_send(conn, reply, nullptr);
+                        sd_bus_message_unref(reply);
+                    }
+                }
+                sd_bus_message_unref(m);
+            }
+            if (r > 0)
+            {
+                continue;
+            }
+            sd_bus_wait(conn, 20000);
+        }
+    }
+
+    std::string state;
+    sd_bus* conn = nullptr;
+    std::atomic<bool> stop{false};
+    std::thread worker;
+};
+
+TEST_F(PostCodeHostFixture, Startup_HostReportsRunning_BootCodesPersistedOnOff)
+{
+    pc.reset();
+    FakeHostStateService host(kRunning);
+    ASSERT_TRUE(host.ok());
+    sd_event* ev2 = nullptr;
+    sd_event_default(&ev2);
+    EventPtr event2 = EventPtr(ev2);
+    auto pc2 = std::make_unique<PostCode>(
+        bus, "/xyz/openbmc_project/State/Boot/PostCode/startup_run", event2,
+        node);
+
+    emitPostCodeSignal(makeCode(kCode10, {0x01}));
+    ASSERT_EQ(1u, pc2->currentBootCycleCount());
+    emitHostStateSignal(kOff);
+
+    EXPECT_TRUE(fs::exists(logPath / "1"));
+    auto codes = pc2->getPostCodesWithTimeStamp(1);
+    ASSERT_EQ(1u, codes.size());
+    EXPECT_EQ(kCode10, std::get<0>(codes.begin()->second));
+}
+
+TEST_F(PostCodeHostFixture, Startup_HostReportsOff_CodesDiscardedOnOff)
+{
+    pc.reset();
+    FakeHostStateService host(kOff);
+    ASSERT_TRUE(host.ok());
+    sd_event* ev2 = nullptr;
+    sd_event_default(&ev2);
+    EventPtr event2 = EventPtr(ev2);
+    auto pc2 = std::make_unique<PostCode>(
+        bus, "/xyz/openbmc_project/State/Boot/PostCode/startup_off", event2,
+        node);
+
+    emitPostCodeSignal(makeCode(kCode10, {}));
+    ASSERT_EQ(1u, pc2->currentBootCycleCount());
+    emitHostStateSignal(kOff);
+
+    EXPECT_FALSE(fs::exists(logPath / "1"));
+}
+
+TEST_F(PostCodeHostFixture, Constructor_SelfReferencingStateFiles_Tolerated)
+{
+    pc.reset();
+    fs::create_symlink(CurrentBootCycleIndexName,
+                       logPath / CurrentBootCycleIndexName);
+    fs::create_symlink(CurrentBootCycleCountName,
+                       logPath / CurrentBootCycleCountName);
+
+    auto pc2 = reload("/xyz/openbmc_project/State/Boot/PostCode/loop_state");
+
+    EXPECT_EQ(0u, pc2->currentBootCycleCount());
+}
+
+TEST_F(PostCodeHostFixture, GetPostCodes_SelfReferencingArchive_ReturnsEmpty)
+{
+    auto name = std::to_string(pc->maxBootCycleNum());
+    fs::create_symlink(name, logPath / name);
+
+    EXPECT_TRUE(pc->getPostCodes(1).empty());
+
+    fs::remove(logPath / name);
+}
+
+TEST_F(PostCodeHostFixture, GetPostCodesWithTimeStamp_SelfReferencingArchive)
+{
+    fs::create_symlink("0", logPath / "0");
+
+    EXPECT_TRUE(pc->getPostCodesWithTimeStamp(0).empty());
+
+    fs::remove(logPath / "0");
+}
+
+TEST_F(PostCodeHostFixture, SavePostCodes_ExceedsCapacity_OldestEvicted)
+{
+    emitHostStateSignal(kRunning);
+    const int total = MAX_POST_CODE_SIZE_PER_CYCLE + 20;
+    for (int i = 0; i < total; ++i)
+    {
+        auto signal = bus.new_signal(
+            (std::string(PostCodePath) + std::to_string(node)).c_str(),
+            "org.freedesktop.DBus.Properties", "PropertiesChanged");
+        signal.append(std::string("xyz.openbmc_project.State.Boot.Raw"));
+        std::map<std::string, std::variant<postcode_t>> changed;
+        changed["Value"] = makeCode({static_cast<uint8_t>(i & 0xFF)}, {});
+        signal.append(changed);
+        signal.append(std::vector<std::string>{});
+        signal.signal_send();
+    }
+    bus.flush();
+    for (int i = 0; i < 100; ++i)
+    {
+        bus.wait(10000ULL);
+        while (bus.process_discard())
+        {}
+    }
+
+    emitHostStateSignal(kOff);
+
+    auto codes = pc->getPostCodesWithTimeStamp(1);
+    EXPECT_EQ(static_cast<size_t>(MAX_POST_CODE_SIZE_PER_CYCLE), codes.size());
+}
