@@ -110,10 +110,18 @@ struct PostCode : sdbusplus::server::object_t<post_code, delete_all>
                 {
                     if (this->shutdownRequested)
                     {
-                        phosphor::logging::log<phosphor::logging::level::INFO>(
-                            "Ignoring post code, shutdown requested");
+                        // Edge-triggered: post codes can arrive at ~1kHz and a
+                        // journal write per code starves the sd_event loop.
+                        if (!this->ignoreLogged)
+                        {
+                            phosphor::logging::log<
+                                phosphor::logging::level::INFO>(
+                                "Ignoring post codes, shutdown requested");
+                            this->ignoreLogged = true;
+                        }
                         return;
                     }
+                    this->ignoreLogged = false;
                     this->savePostCodes(
                         std::get<postcode_t>(valPropMap->second));
                 }
@@ -279,6 +287,7 @@ struct PostCode : sdbusplus::server::object_t<post_code, delete_all>
     uint16_t currentBootCycleIndex = 0;
     bool hostOff = true;
     bool shutdownRequested = false;
+    bool ignoreLogged = false;
     bool bootInProgress = false;
     sdbusplus::bus::match_t propertiesChangedSignalRaw;
     sdbusplus::bus::match_t propertiesChangedSignalCurrentHostState;
